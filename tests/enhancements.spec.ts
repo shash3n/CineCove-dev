@@ -177,7 +177,7 @@ test("daylight surfaces stay readable and the logo and hero follow every accent"
   }
   expect(new Set(colors).size).toBe(3);
   await page.screenshot({
-    path: "test-results/cinevault-daylight.png",
+    path: "test-results/cinecove-daylight.png",
     fullPage: true,
   });
   await page
@@ -185,7 +185,7 @@ test("daylight surfaces stay readable and the logo and hero follow every accent"
     .selectOption("dark");
   await page.getByRole("button", { name: "Home", exact: true }).click();
   await page.screenshot({
-    path: "test-results/cinevault-mint.png",
+    path: "test-results/cinecove-mint.png",
     fullPage: true,
   });
 });
@@ -247,6 +247,7 @@ test("v1 IndexedDB metadata is migrated without clearing the library", async ({
 test("MKV exposes and plays embedded subtitle and alternate audio tracks locally", async ({
   page,
 }) => {
+  test.setTimeout(90000);
   await page.addInitScript(() => {
     const OriginalAudio = window.Audio;
     (window as any).Audio = function (src?: string) {
@@ -284,7 +285,7 @@ test("MKV exposes and plays embedded subtitle and alternate audio tracks locally
       "-i",
       "captions.srt",
       "-t",
-      "12",
+      "180",
       "-map",
       "0:v",
       "-map",
@@ -343,8 +344,9 @@ test("MKV exposes and plays embedded subtitle and alternate audio tracks locally
   });
   // Defaults are applied without opening a playback menu.
   await expect
-    .poll(() =>
-      page.evaluate(() => (window as any).__alternateAudio.readyState),
+    .poll(
+      () => page.evaluate(() => (window as any).__alternateAudio.readyState),
+      { timeout: 30000 },
     )
     .toBeGreaterThanOrEqual(2);
   await expect(page.locator("video")).toHaveJSProperty("muted", true);
@@ -358,7 +360,7 @@ test("MKV exposes and plays embedded subtitle and alternate audio tracks locally
     .poll(() =>
       page.evaluate(
         () =>
-          JSON.parse(localStorage.getItem("cinevault.preferences")!)
+          JSON.parse(localStorage.getItem("cinecove.preferences")!)
             .captionsEnabled,
       ),
     )
@@ -400,6 +402,54 @@ test("MKV exposes and plays embedded subtitle and alternate audio tracks locally
       page.evaluate(() => (window as any).__alternateAudio.playbackRate),
     )
     .toBe(1.5);
+  // Cross a real extracted-audio boundary with the controls hidden.
+  // Internal pause/play must not be treated as viewer activity.
+  await page.locator("video").evaluate(async (v: HTMLVideoElement) => {
+    v.currentTime = 110;
+    await v.play().catch((error: DOMException) => {
+      if (error.name !== "AbortError") throw error;
+    });
+  });
+  await expect
+    .poll(
+      () => page.locator("video").evaluate((v: HTMLVideoElement) => !v.paused),
+      { timeout: 30000 },
+    )
+    .toBe(true);
+  await expect(page.locator(".player-stage")).toHaveClass(/controls-hidden/);
+  const priorAudio = await page.evaluate(
+    () => (window as any).__alternateAudio.src,
+  );
+  await page.locator("video").evaluate((v: HTMLVideoElement) => {
+    (window as any).__seamControlsShown = false;
+    (window as any).__seamPauses = 0;
+    v.addEventListener("pause", () => (window as any).__seamPauses++);
+    const stage = v.closest(".player-stage")!;
+    const observer = new MutationObserver(() => {
+      if (stage.classList.contains("controls-visible"))
+        (window as any).__seamControlsShown = true;
+    });
+    observer.observe(stage, { attributes: true, attributeFilter: ["class"] });
+    (window as any).__seamObserver = observer;
+    v.currentTime = 119.8;
+  });
+  await expect
+    .poll(
+      () =>
+        page.evaluate((prior) => {
+          const a = (window as any).__alternateAudio as HTMLAudioElement;
+          return a.src !== prior && !a.paused && a.readyState >= 2;
+        }, priorAudio),
+      { timeout: 30000 },
+    )
+    .toBe(true);
+  expect(
+    await page.evaluate(() => (window as any).__seamPauses),
+  ).toBeGreaterThan(0);
+  expect(await page.evaluate(() => (window as any).__seamControlsShown)).toBe(
+    false,
+  );
+  await page.evaluate(() => (window as any).__seamObserver.disconnect());
   await page.locator("video").evaluate((v: HTMLVideoElement) => v.pause());
   await expect
     .poll(() => page.evaluate(() => (window as any).__alternateAudio.paused))
@@ -416,10 +466,12 @@ test("MKV exposes and plays embedded subtitle and alternate audio tracks locally
     v.pause();
   });
   await page.getByRole("button", { name: "Back to library" }).click();
+  await page.getByRole("button", { name: "Close video", exact: true }).click();
   await page
     .locator(".library-section")
     .getByRole("button", { name: "Play Embedded.mkv", exact: true })
     .click();
+  await page.getByRole("button", { name: "Expand video", exact: true }).click();
   await expect(page.locator(".resume-note")).toBeVisible();
   await page.screenshot({
     path: "test-results/resume-toast.png",

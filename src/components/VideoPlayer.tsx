@@ -47,7 +47,11 @@ import {
 import { parseSubtitles } from "../lib/subtitles";
 import { SubtitleAppearance, subtitleStyle } from "./SubtitleAppearance";
 import { EmbeddedMediaService, trackLabel } from "../lib/embedded";
-import type { EmbeddedTrack, MediaProbe } from "../lib/embedded";
+import type {
+  EmbeddedTrack,
+  MediaProbe,
+  TrackMediaService,
+} from "../lib/embedded";
 import { useSegmentAudio } from "../lib/useSegmentAudio";
 const speeds = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3];
 import { TimelinePreview } from "../lib/timelinePreview";
@@ -410,7 +414,9 @@ export function AudioTrackMenu({
   inspection,
   loading,
   onCancel,
+  remote = false,
 }: {
+  remote?: boolean;
   tracks: AudioTrack[];
   onSelect: (id: string) => void;
   onOutput: () => void;
@@ -442,15 +448,16 @@ export function AudioTrackMenu({
               key={t.index}
               disabled={!t.supported}
               onClick={() => onEmbedded?.(t)}
+              aria-pressed={selectedEmbedded === t.index}
             >
               {trackLabel(t)}
               {selectedEmbedded === t.index && <Check size={14} />}
             </button>
           ))}
           <p className="fine-print">
-            Alternate audio is decoded locally in 2-minute windows. Seeking may
-            briefly buffer. Output is stereo AAC; the original track is
-            untouched.
+            {remote
+              ? "Alternate audio is prepared on the host in 2-minute stereo AAC windows. Audio quality may differ from the original. Seeking may briefly buffer; the video stays unchanged."
+              : "Alternate audio is decoded locally in 30-second windows, with the next window prepared ahead. Seeking may briefly buffer. Output is stereo AAC; the original track is untouched."}
           </p>
         </>
       )}
@@ -706,9 +713,22 @@ export function PlayerControls({
     </div>
   );
 }
+type PlayerSource =
+  | { file: File; remote?: never }
+  | {
+      file?: never;
+      remote: {
+        url: string;
+        paused: boolean;
+        createTracks?: () => TrackMediaService;
+        onCheckpoint: (position: number, paused: boolean) => void;
+        diagnostics?: () => Promise<unknown> | unknown;
+      };
+    };
 export default function VideoPlayer({
   entry,
   file,
+  remote,
   prefs,
   setPrefs,
   onSave,
@@ -729,7 +749,6 @@ export default function VideoPlayer({
   onPrevious,
 }: {
   entry: VideoEntry;
-  file: File;
   prefs: Preferences;
   setPrefs: (p: Preferences) => void;
   onSave: (patch: Partial<VideoEntry>) => void;
@@ -748,7 +767,7 @@ export default function VideoPlayer({
   onExpand: () => void;
   previousVideo?: VideoEntry;
   onPrevious: () => void;
-}) {
+} & PlayerSource) {
   const video = useRef<HTMLVideoElement>(null),
     stage = useRef<HTMLDivElement>(null),
     service = useRef(new PlaybackService()),
@@ -758,7 +777,9 @@ export default function VideoPlayer({
     originalResume = useRef(isWatched(entry) ? 0 : entry.position),
     pendingStart = useRef(true),
     lastWatched = useRef(isWatched(entry));
-  const embeddedService = useRef<EmbeddedMediaService | null>(null);
+  const embeddedService = useRef<TrackMediaService | null>(null);
+  const remoteCheckpoint = useRef(remote?.onCheckpoint);
+  remoteCheckpoint.current = remote?.onCheckpoint;
   const callbacks = useRef({ onSave, onClose, notify, prefs, onNext });
   callbacks.current = { onSave, onClose, notify, prefs, onNext };
   const [src, setSrc] = useState(""),
@@ -779,10 +800,10 @@ export default function VideoPlayer({
     } | null>(null),
     [converted, setConverted] = useState(false),
     [showResume, setShowResume] = useState(
-      !prefs.autoResume && originalResume.current > 5,
+      !remote && !prefs.autoResume && originalResume.current > 5,
     ),
     [resumeNote, setResumeNote] = useState(
-      prefs.autoResume && originalResume.current > 5,
+      (!!remote || prefs.autoResume) && originalResume.current > 5,
     ),
     [cues, setCues] = useState<Cue[]>([]),
     [subtitleName, setSubtitleName] = useState(""),
@@ -806,6 +827,69 @@ export default function VideoPlayer({
   const autoSubtitle = useRef(false),
     autoAudio = useRef(false);
   const [metadataReady, setMetadataReady] = useState(false);
+  const [openingTooLong, setOpeningTooLong] = useState(false);
+  const [playbackDetails, setPlaybackDetails] = useState("");
+  const playbackMetrics = useRef({ stalls: 0, stalledMs: 0, waitingSince: 0 });
+  const finishWaiting = () => {
+    const metrics = playbackMetrics.current;
+    if (metrics.waitingSince) {
+      metrics.stalledMs += performance.now() - metrics.waitingSince;
+      metrics.waitingSince = 0;
+    }
+    setWaiting(false);
+  };
+  const copyPlaybackDetails = async () => {
+    const v = video.current;
+    if (!v || !remote) return;
+    const metrics = playbackMetrics.current;
+    let bufferedSeconds = 0;
+    for (let i = 0; i < v.buffered.length; i++)
+      if (
+        v.buffered.start(i) <= v.currentTime &&
+        v.buffered.end(i) >= v.currentTime
+      )
+        bufferedSeconds = v.buffered.end(i) - v.currentTime;
+    const text = JSON.stringify(
+      {
+        browser: navigator.userAgent,
+        secureContext: isSecureContext,
+        workerControllingPage: !!navigator.serviceWorker?.controller,
+        media: {
+          readyState: v.readyState,
+          networkState: v.networkState,
+          errorCode: v.error?.code ?? null,
+          currentTime: v.currentTime,
+          duration: Number.isFinite(v.duration) ? v.duration : null,
+          videoWidth: v.videoWidth,
+          videoHeight: v.videoHeight,
+          bufferedSeconds,
+          stalls: metrics.stalls,
+          stalledMs: Math.round(
+            metrics.stalledMs +
+              (metrics.waitingSince
+                ? performance.now() - metrics.waitingSince
+                : 0),
+          ),
+        },
+        peer: await remote.diagnostics?.(),
+      },
+      null,
+      2,
+    );
+    try {
+      await navigator.clipboard.writeText(text);
+      notify("Playback details copied. Paste them into your support message.");
+    } catch {
+      setPlaybackDetails(text);
+    }
+  };
+  useEffect(() => {
+    setOpeningTooLong(false);
+    setPlaybackDetails("");
+    if (!remote || !waiting || error) return;
+    const timer = setTimeout(() => setOpeningTooLong(true), 20000);
+    return () => clearTimeout(timer);
+  }, [remote?.url, waiting, error]);
   const rememberCaptions = (enabled: boolean) => {
     subtitleChosen.current = true;
     setPrefs({ ...callbacks.current.prefs, captionsEnabled: enabled });
@@ -818,11 +902,24 @@ export default function VideoPlayer({
     speed,
     notify,
   );
+  const toggleWhileBuffering = segmentAudio.toggleWhileBuffering;
   useEffect(() => {
     let cancelled = false;
-    const engine = new EmbeddedMediaService(file);
+    const engine = file
+      ? new EmbeddedMediaService(file)
+      : remote?.createTracks?.();
+    if (!engine) {
+      setInspection(
+        "The host does not support embedded track sharing. Browser tracks and your own subtitle files remain available.",
+      );
+      return;
+    }
     embeddedService.current = engine;
-    setInspection("Inspecting embedded tracks locally…");
+    setInspection(
+      remote
+        ? "Reading embedded tracks from the host…"
+        : "Inspecting embedded tracks locally…",
+    );
     setProbe(null);
     engine
       .probe()
@@ -846,8 +943,11 @@ export default function VideoPlayer({
       cancelled = true;
       subtitleRequest.current++;
       engine.dispose();
+      if (embeddedService.current !== engine)
+        embeddedService.current?.dispose();
+      embeddedService.current = null;
     };
-  }, [file]);
+  }, [file, remote?.createTracks]);
   const loadEmbeddedSubtitle = async (
     track: EmbeddedTrack,
     automatic = false,
@@ -879,6 +979,7 @@ export default function VideoPlayer({
     setSubtitleBusy(false);
     segmentAudio.restore();
     embeddedService.current?.dispose();
+    if (remote?.createTracks) embeddedService.current = remote.createTracks();
   };
   const [resumeHeld, setResumeHeld] = useState(false);
   useEffect(() => {
@@ -891,7 +992,8 @@ export default function VideoPlayer({
   );
   const save = useCallback(() => {
     const v = video.current;
-    if (v && Number.isFinite(v.duration) && v.duration > 0)
+    if (v && Number.isFinite(v.duration) && v.duration > 0) {
+      remoteCheckpoint.current?.(v.currentTime, v.paused);
       callbacks.current.onSave({
         position: v.currentTime,
         duration: v.duration,
@@ -901,6 +1003,7 @@ export default function VideoPlayer({
         speed: v.playbackRate,
         completed: v.currentTime / v.duration >= WATCHED_THRESHOLD,
       });
+    }
   }, []);
   useEffect(() => {
     const previous = document.activeElement as HTMLElement;
@@ -922,7 +1025,7 @@ export default function VideoPlayer({
   useEffect(() => {
     alive.current = true;
     const engine = service.current;
-    setSrc(engine.open(file));
+    setSrc(remote?.url ?? (file ? engine.open(file) : ""));
     return () => {
       alive.current = false;
       save();
@@ -930,7 +1033,7 @@ export default function VideoPlayer({
       engine.release();
       clearTimeout(hideTimer.current);
     };
-  }, [file, save]);
+  }, [file, remote?.url, save]);
   useEffect(() => {
     const v = video.current;
     if (v) {
@@ -958,10 +1061,16 @@ export default function VideoPlayer({
   const toggle = useCallback(() => {
     const v = video.current;
     if (!v || showResume) return;
+    const intent = toggleWhileBuffering();
+    if (intent !== undefined) {
+      setPlaying(intent);
+      wake();
+      return;
+    }
     if (v.paused) safePlay();
     else v.pause();
     wake();
-  }, [safePlay, showResume, wake]);
+  }, [safePlay, showResume, wake, toggleWhileBuffering]);
   const seek = useCallback(
     (s: number) => {
       const v = video.current;
@@ -1154,7 +1263,7 @@ export default function VideoPlayer({
               enabled: i === index,
             })),
           );
-        } else segmentAudio.select(preferred, !showResume);
+        } else if (!remote) segmentAudio.select(preferred, !showResume);
       }
     }
     if (!autoSubtitle.current && !subtitleChosen.current) {
@@ -1261,7 +1370,7 @@ export default function VideoPlayer({
     }
   };
   const convert = async (mode: "remux" | "transcode") => {
-    if (busy) return;
+    if (busy || !file) return;
     segmentAudio.restore();
     video.current?.pause();
     setBusy(true);
@@ -1353,18 +1462,20 @@ export default function VideoPlayer({
           }}
         >
           <ArrowLeft size={18} />
-          <span>Back to library</span>
+          <span>{remote ? "Back to session" : "Back to library"}</span>
         </button>
         <span className="player-wordmark">
-          CINEVAULT <i>/</i> NOW PLAYING
+          CINECOVE <i>/</i> NOW PLAYING
         </span>
-        <button
-          className={`icon-button ${entry.favorite ? "accent" : ""}`}
-          onClick={onFavorite}
-          aria-label="Toggle favorite"
-        >
-          <Heart size={20} fill={entry.favorite ? "currentColor" : "none"} />
-        </button>
+        {!remote && (
+          <button
+            className={`icon-button ${entry.favorite ? "accent" : ""}`}
+            onClick={onFavorite}
+            aria-label="Toggle favorite"
+          >
+            <Heart size={20} fill={entry.favorite ? "currentColor" : "none"} />
+          </button>
+        )}
       </header>
       <div
         ref={stage}
@@ -1404,14 +1515,15 @@ export default function VideoPlayer({
             });
             if (pendingStart.current) {
               pendingStart.current = false;
-              if (prefs.autoResume && originalResume.current > 0)
+              if ((remote || prefs.autoResume) && originalResume.current > 0)
                 v.currentTime = Math.min(originalResume.current, v.duration);
-              if (!showResume) safePlay();
+              if (!showResume && (!remote || !remote.paused)) safePlay();
             }
           }}
           onTimeUpdate={() => {
             const v = video.current!;
             setPosition(v.currentTime);
+            remoteCheckpoint.current?.(v.currentTime, v.paused);
             const watched =
               v.duration > 0 && v.currentTime / v.duration >= WATCHED_THRESHOLD;
             if (
@@ -1425,6 +1537,8 @@ export default function VideoPlayer({
           }}
           onPlay={() => setPlaying(true)}
           onPause={() => {
+            if (segmentAudio.isInternalPause()) return;
+            finishWaiting();
             setPlaying(false);
             save();
           }}
@@ -1433,9 +1547,23 @@ export default function VideoPlayer({
             save();
             if (callbacks.current.prefs.autoNext) callbacks.current.onNext();
           }}
-          onWaiting={() => setWaiting(true)}
-          onPlaying={() => setWaiting(false)}
-          onCanPlay={() => setWaiting(false)}
+          onWaiting={() => {
+            const v = video.current;
+            if (
+              v &&
+              v.currentTime > 0 &&
+              !v.paused &&
+              !v.seeking &&
+              !segmentAudio.isInternalPause() &&
+              !playbackMetrics.current.waitingSince
+            ) {
+              playbackMetrics.current.stalls++;
+              playbackMetrics.current.waitingSince = performance.now();
+            }
+            setWaiting(true);
+          }}
+          onPlaying={finishWaiting}
+          onCanPlay={finishWaiting}
           onError={() => {
             setWaiting(false);
             setError(playbackError(video.current?.error));
@@ -1450,8 +1578,21 @@ export default function VideoPlayer({
               <span>
                 {segmentAudio.loading
                   ? "Preparing selected audio locally…"
-                  : "Opening your video…"}
+                  : openingTooLong
+                    ? "The video is taking longer than expected to open."
+                    : "Opening your video…"}
               </span>
+              {remote && openingTooLong && (
+                <button
+                  className="button subtle"
+                  onClick={() => void copyPlaybackDetails()}
+                >
+                  Copy playback details
+                </button>
+              )}
+              {playbackDetails && (
+                <pre className="remote-playback-details">{playbackDetails}</pre>
+              )}
             </div>
           )}
         {!playing &&
@@ -1570,7 +1711,7 @@ export default function VideoPlayer({
             ) : (
               <>
                 <div className="conversion-options">
-                  {file.size <= CONVERSION_LIMIT && (
+                  {file && file.size <= CONVERSION_LIMIT && (
                     <>
                       <button
                         className="button primary"
@@ -1598,9 +1739,11 @@ export default function VideoPlayer({
                   </button>
                 </div>
                 <p className="fine-print">
-                  {file.size > CONVERSION_LIMIT
-                    ? `This file is ${size(file.size)}. Local conversion is limited to 256 MB. Convert large movies to H.264/AAC MP4 with a desktop tool.`
-                    : "Conversion runs locally and temporarily uses browser memory. Repackaging preserves video quality; full conversion uses H.264/AAC, up to 1080p. Some codecs cannot be converted. Your original stays untouched."}
+                  {!file
+                    ? "Remote playback sends original bytes. This browser must support the shared video format; local conversion is unavailable for remote sources."
+                    : file.size > CONVERSION_LIMIT
+                      ? `This file is ${size(file.size)}. Local conversion is limited to 256 MB. Convert large movies to H.264/AAC MP4 with a desktop tool.`
+                      : "Conversion runs locally and temporarily uses browser memory. Repackaging preserves video quality; full conversion uses H.264/AAC, up to 1080p. Some codecs cannot be converted. Your original stays untouched."}
                 </p>
               </>
             )}
@@ -1675,9 +1818,10 @@ export default function VideoPlayer({
             )}
             {menu === "audio" && (
               <AudioTrackMenu
+                remote={!!remote}
                 tracks={audio}
                 embedded={
-                  !audio.length
+                  remote || !audio.length
                     ? probe?.tracks.filter((t) => t.type === "audio")
                     : []
                 }
@@ -1690,6 +1834,7 @@ export default function VideoPlayer({
                 loading={segmentAudio.loading}
                 onCancel={cancelTracks}
                 onSelect={(id) => {
+                  segmentAudio.restore();
                   audioChosen.current = true;
                   const a = (video.current as any)?.audioTracks;
                   if (a) {
@@ -1710,6 +1855,21 @@ export default function VideoPlayer({
             {menu === "settings" && (
               <>
                 <h3>Playback details</h3>
+                {remote && (
+                  <>
+                    <button
+                      className="menu-row"
+                      onClick={() => void copyPlaybackDetails()}
+                    >
+                      Copy playback details
+                    </button>
+                    {playbackDetails && (
+                      <pre className="remote-playback-details">
+                        {playbackDetails}
+                      </pre>
+                    )}
+                  </>
+                )}
                 <div className="player-setting">
                   <span>Source</span>
                   <strong>
@@ -1785,7 +1945,7 @@ export default function VideoPlayer({
           toggleFullscreen={toggleFullscreen}
           pip={pip}
           canPip={!!document.pictureInPictureEnabled}
-          mediaSource={src}
+          mediaSource={remote ? undefined : src}
           shortcuts={prefs.keyboardShortcuts}
           autoNext={prefs.autoNext}
           setAutoNext={() => setPrefs({ ...prefs, autoNext: !prefs.autoNext })}
@@ -1820,7 +1980,9 @@ export default function VideoPlayer({
                 {resolution(entry)}
               </>
             )}
-            <span className="local-pill">LOCAL FILE</span>
+            <span className="local-pill">
+              {remote ? "REMOTE VIDEO" : "LOCAL FILE"}
+            </span>
           </p>
         </div>
         <button className="button subtle" onClick={() => setHints(true)}>

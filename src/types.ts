@@ -92,6 +92,7 @@ export interface Cue {
   text: string;
 }
 export type Page =
+  | "Remote sharing"
   | "Home"
   | "All Videos"
   | "Recently Played"

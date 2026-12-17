@@ -179,6 +179,7 @@ export function playbackError(error?: MediaError | null) {
 }
 export const CONVERSION_LIMIT = 256 * 1024 * 1024;
 export class PlaybackService {
+  private generation = 0;
   private url?: string;
   private engine?: import("@ffmpeg/ffmpeg").FFmpeg;
   open(file: File | Blob) {
@@ -191,21 +192,25 @@ export class PlaybackService {
     this.url = undefined;
   }
   cancel() {
+    this.generation++;
     this.engine?.terminate();
     this.engine = undefined;
   }
   async convert(
     file: File,
-    mode: "remux" | "transcode",
+    mode: "remux" | "transcode" | "remote",
     progress: (n: number, message: string) => void,
   ): Promise<Blob> {
     if (file.size > CONVERSION_LIMIT)
       throw new Error(
         "Browser conversion is limited to 256 MB to protect memory. For this movie, convert to H.264/AAC MP4 with a desktop tool such as HandBrake or FFmpeg. Your original stays untouched.",
       );
+    const generation = this.generation;
     try {
       progress(0, "Loading the local compatibility engine…");
       const { FFmpeg } = await import("@ffmpeg/ffmpeg");
+      if (generation !== this.generation)
+        throw new Error("Conversion cancelled.");
       const engine = new FFmpeg();
       this.engine = engine;
       engine.on("progress", ({ progress: p }) =>
@@ -236,17 +241,23 @@ export class PlaybackService {
           ? ["-c:v", "copy", "-c:a", "aac"]
           : [
               "-vf",
-              "scale='min(1920,iw)':-2",
+              mode === "remote"
+                ? "scale='min(1280,iw)':-2"
+                : "scale='min(1920,iw)':-2",
               "-c:v",
               "libx264",
               "-preset",
               "ultrafast",
               "-crf",
               "23",
+              ...(mode === "remote"
+                ? ["-maxrate", "2500k", "-bufsize", "5000k"]
+                : []),
               "-pix_fmt",
               "yuv420p",
               "-c:a",
               "aac",
+              ...(mode === "remote" ? ["-b:a", "128k", "-ac", "2"] : []),
             ]),
         "-movflags",
         "+faststart",

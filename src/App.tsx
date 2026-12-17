@@ -2,7 +2,15 @@ import { loadQueue, moveQueue } from "./lib/queue";
 import { PlaybackQueue } from "./components/PlaybackQueue";
 import { canContinue, isWatched } from "./lib/playback";
 import { PlaylistVideoPicker } from "./components/PlaylistVideoPicker";
-import { useState, useRef, useEffect, useCallback } from "react";
+import {
+  useState,
+  useRef,
+  useEffect,
+  useCallback,
+  lazy,
+  Suspense,
+} from "react";
+import type { ShareSelection } from "./remote/RemoteSharing";
 import {
   Plus,
   FolderOpen,
@@ -66,6 +74,11 @@ import {
   LoadingIndicator,
   ErrorDialog,
 } from "./components/UI";
+const RemoteSharing =
+  import.meta.env.VITE_REMOTE_STREAMING_SPIKE === "true"
+    ? lazy(() => import("./remote/RemoteSharing"))
+    : null;
+
 type Notice = { id: number; text: string; error?: boolean };
 export default function App() {
   const [videos, setVideos] = useState<VideoEntry[]>([]),
@@ -79,11 +92,18 @@ export default function App() {
     } | null>(null),
     [episodeEditor, setEpisodeEditor] = useState<VideoEntry | null>(null),
     [prefs, setPrefsState] = useState(loadPreferences),
-    [page, setPageState] = useState<Page>("Home"),
+    [page, setPageState] = useState<Page>(() =>
+      import.meta.env.VITE_REMOTE_STREAMING_SPIKE === "true" &&
+      location.pathname.startsWith("/remote-spike/watch/")
+        ? "Remote sharing"
+        : "Home",
+    ),
     [search, setSearch] = useState(""),
     [sort, setSort] = useState(prefs.sort),
     [format, setFormat] = useState(""),
     [res, setRes] = useState(""),
+    [watchStatus, setWatchStatus] = useState(""),
+    [mediaType, setMediaType] = useState(""),
     [view, setView] = useState<"grid" | "list">("grid"),
     [sidebar, setSidebar] = useState(false),
     [importDialog, setImportDialog] = useState(false),
@@ -111,6 +131,14 @@ export default function App() {
       action: () => void;
     } | null>(null),
     [help, setHelp] = useState(false);
+  const [remoteOpen, setRemoteOpen] = useState(
+    () =>
+      import.meta.env.VITE_REMOTE_STREAMING_SPIKE === "true" &&
+      location.pathname.startsWith("/remote-spike/watch/"),
+  );
+  const [shareSelection, setShareSelection] = useState<ShareSelection | null>(
+    null,
+  );
   const [syncStatus, setSyncStatus] = useState("Checking connected folders…");
   const files = useRef(new Map<string, File>()),
     entries = useRef(videos),
@@ -131,7 +159,7 @@ export default function App() {
   }, []);
   useEffect(() => {
     try {
-      localStorage.setItem("cinevault.queue", JSON.stringify(queueIds));
+      localStorage.setItem("cinecove.queue", JSON.stringify(queueIds));
     } catch {
       notify("Queue could not be saved in this browser.", true);
     }
@@ -291,7 +319,7 @@ export default function App() {
             ? `${needsPermission} folder(s) need permission. Use Reconnect below; allow access on every visit if Chrome offers it.`
             : folders.length
               ? `Auto-sync on · Last checked ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`
-              : "Connected folders sync automatically every 30 seconds and when you return to CineVault.",
+              : "Connected folders sync automatically every 30 seconds and when you return to CineCove.",
       );
     } finally {
       importLock.current = false;
@@ -336,7 +364,7 @@ export default function App() {
       );
       const a = document.createElement("a");
       a.href = url;
-      a.download = `cinevault-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      a.download = `cinecove-backup-${new Date().toISOString().slice(0, 10)}.json`;
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
       notify(
@@ -352,7 +380,7 @@ export default function App() {
         throw new Error("Backup exceeds the 100 MB safety limit.");
       const data = parseBackup(await file.text());
       setConfirm({
-        title: "Import CineVault data?",
+        title: "Import CineCove data?",
         message: `Merge ${data.videos.length} videos, ${data.playlists.length} playlists and ${data.shows.length} shows. Matching IDs use the backup's metadata; other entries stay. Preferences are restored. Reconnect folders on a new device.`,
         action: async () => {
           if (importLock.current) {
@@ -407,8 +435,10 @@ export default function App() {
   }
   useEffect(() => {
     const restore = () => {
-      const state = history.state?.cinevault;
+      const state = history.state?.cinecove;
       if (state) {
+        if (state.page === "Remote sharing" && RemoteSharing)
+          setRemoteOpen(true);
         setPageState(state.page);
         setFolderLocation(state.folder || null);
         const file = state.playerId
@@ -418,29 +448,34 @@ export default function App() {
         setSearch("");
         setFormat("");
         setRes("");
+        setWatchStatus("");
+        setMediaType("");
       }
     };
-    if (history.state?.cinevault) restore();
+    if (history.state?.cinecove) restore();
     else
       history.replaceState(
-        { ...history.state, cinevault: { page: "Home", folder: null } },
+        { ...history.state, cinecove: { page, folder: null } },
         "",
       );
     window.addEventListener("popstate", restore);
     return () => window.removeEventListener("popstate", restore);
   }, []);
   const navigateFolder = (folder: FolderLocation | null) => {
-    history.pushState({ cinevault: { page, folder } }, "");
+    history.pushState({ cinecove: { page, folder } }, "");
     setFolderLocation(folder);
   };
   const setPage = (p: Page) => {
     if (p !== page || folderLocation)
-      history.pushState({ cinevault: { page: p, folder: null } }, "");
+      history.pushState({ cinecove: { page: p, folder: null } }, "");
+    if (p === "Remote sharing") setRemoteOpen(true);
     setPageState(p);
     setFolderLocation(null);
     setSearch("");
     setFormat("");
     setRes("");
+    setWatchStatus("");
+    setMediaType("");
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
   useEffect(() => {
@@ -675,7 +710,7 @@ export default function App() {
     }
     update(v.id, { continueHidden: false });
     history.pushState(
-      { cinevault: { page, folder: folderLocation, playerId: v.id } },
+      { cinecove: { page, folder: folderLocation, playerId: v.id } },
       "",
     );
     setPlayer({ id: v.id, file });
@@ -792,7 +827,7 @@ export default function App() {
   const remove = (v: VideoEntry) =>
     setConfirm({
       title: "Remove from your library?",
-      message: `“${v.name}” will be removed from CineVault. Your original file stays on your device.`,
+      message: `“${v.name}” will be removed from CineCove. Your original file stays on your device.`,
       action: () => {
         if (importLock.current) {
           notify("Please wait for the folder scan or import to finish.");
@@ -862,7 +897,41 @@ export default function App() {
   const nextVideo = queueVideos.length
     ? queueVideos[queueIndex + 1]
     : episodeOrder[episodeIndex + 1];
+  async function shareVideo(entry: VideoEntry) {
+    setRemoteOpen(true);
+    setPage("Remote sharing");
+    setShareSelection({ entry });
+    try {
+      let file = files.current.get(entry.id);
+      if (!file) {
+        const resolved = await resolveVideoFile(
+          entry,
+          folders.find((folder) => folder.id === entry.folderId),
+        );
+        if (resolved) {
+          file = resolved.file;
+          files.current.set(entry.id, file);
+        }
+      }
+      if (!file) return;
+      setShareSelection({ entry, file });
+      setRemoteOpen(true);
+      setPage("Remote sharing");
+    } catch {
+      notify(
+        "File access is unavailable. Reconnect this video before sharing.",
+        true,
+      );
+    }
+  }
   const actions: LibraryActions = {
+    ...(RemoteSharing
+      ? {
+          share: (entry: VideoEntry) => {
+            void shareVideo(entry);
+          },
+        }
+      : {}),
     play,
     queue: addQueue,
     favorite: (v) => update(v.id, { favorite: !v.favorite }),
@@ -928,6 +997,8 @@ export default function App() {
       (v) =>
         v.name.toLowerCase().includes(search.toLowerCase()) &&
         (!format || v.format === format) &&
+        (!watchStatus || isWatched(v) === (watchStatus === "watched")) &&
+        (!mediaType || !!episodeFor(v, shows) === (mediaType === "tv")) &&
         (!res ||
           (res === "SD"
             ? (v.sourceHeight || v.height) > 0 &&
@@ -1013,6 +1084,7 @@ export default function App() {
             setSearch(s);
             if (
               page === "Settings" ||
+              page === "Remote sharing" ||
               page === "Playlists" ||
               page === "TV Shows" ||
               page.startsWith("show:")
@@ -1023,7 +1095,50 @@ export default function App() {
           onMenu={() => setSidebar(true)}
         />
         <main>
-          {loading ? (
+          {RemoteSharing && (
+            <>
+              {(remoteOpen || shareSelection) && (
+                <Suspense
+                  fallback={<LoadingIndicator text="Opening remote sharing…" />}
+                >
+                  <RemoteSharing
+                    open={page === "Remote sharing"}
+                    videos={videos}
+                    selectVideo={(video) => {
+                      void shareVideo(video);
+                    }}
+                    browseLibrary={() => setPage("All Videos")}
+                    reconnectFile={(file) => {
+                      const entry = shareSelection?.entry;
+                      if (!entry) return;
+                      if (
+                        file.name !== entry.name ||
+                        file.size !== entry.size ||
+                        file.lastModified !== entry.modified
+                      ) {
+                        notify(
+                          "Choose the original file for this video. If it has changed, import it again.",
+                          true,
+                        );
+                        return;
+                      }
+                      files.current.set(entry.id, file);
+                      setShareSelection({ entry, file });
+                    }}
+                    selection={shareSelection}
+                    close={() => {
+                      setShareSelection(null);
+                      setPage("Home");
+                    }}
+                    prefs={prefs}
+                    setPrefs={setPrefs}
+                    notify={notify}
+                  />
+                </Suspense>
+              )}
+            </>
+          )}
+          {page === "Remote sharing" && RemoteSharing ? null : loading ? (
             <div className="startup">
               <LoadingIndicator text="Opening your private cinema…" />
             </div>
@@ -1380,6 +1495,10 @@ export default function App() {
                 setFormat={setFormat}
                 res={res}
                 setRes={setRes}
+                watchStatus={watchStatus}
+                setWatchStatus={setWatchStatus}
+                mediaType={mediaType}
+                setMediaType={setMediaType}
                 heading={
                   search
                     ? `Results for “${search}”`
@@ -1391,6 +1510,8 @@ export default function App() {
                   !!search ||
                   !!format ||
                   !!res ||
+                  !!watchStatus ||
+                  !!mediaType ||
                   (page !== "Home" && page !== "All Videos")
                 }
                 compact={prefs.compact}
@@ -1452,7 +1573,7 @@ export default function App() {
             <CircleHelp size={13} />A little help <ArrowUpRight size={12} />
           </button>
           <span className="footer-brand">
-            CINEVAULT <span>1.0</span>
+            CINECOVE <span>1.0</span>
           </span>
         </footer>
       </div>
@@ -1505,7 +1626,7 @@ export default function App() {
               update(reconnect.id, { continueHidden: false, missing: false });
               history.pushState(
                 {
-                  cinevault: {
+                  cinecove: {
                     page,
                     folder: folderLocation,
                     playerId: reconnect.id,
@@ -1829,7 +1950,7 @@ export default function App() {
             }
             onClose={() => {
               history.replaceState(
-                { cinevault: { page, folder: folderLocation } },
+                { cinecove: { page, folder: folderLocation } },
                 "",
               );
               setPlayer(null);

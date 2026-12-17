@@ -15,6 +15,7 @@ import {
   ArrowUpRight,
   Tv,
   Github,
+  Share2,
 } from "lucide-react";
 import type { Page, Playlist } from "../types";
 import { Logo } from "./UI";
@@ -26,6 +27,9 @@ const nav = [
   { name: "Continue Watching", icon: Play },
   { name: "Favorites", icon: Heart },
   { name: "Playlists", icon: ListVideo },
+  ...(import.meta.env.VITE_REMOTE_STREAMING_SPIKE === "true"
+    ? [{ name: "Remote sharing" as const, icon: Share2 }]
+    : []),
 ] as const;
 export function AppSidebar({
   page,
@@ -70,6 +74,7 @@ export function AppSidebar({
           {nav.map((n) => (
             <button
               key={n.name}
+              aria-current={page === n.name ? "page" : undefined}
               onClick={() => go(n.name)}
               className={`nav-item ${page === n.name ? "active" : ""}`}
             >
@@ -125,7 +130,7 @@ export function AppSidebar({
           </button>
           <a
             className="nav-item"
-            href="https://github.com/shash3n/CineVault"
+            href="https://github.com/shash3n/CineCove"
             target="_blank"
             rel="noopener noreferrer"
             onClick={close}

@@ -17,6 +17,17 @@ export interface MediaProbe {
   height: number;
   duration: number;
 }
+export interface TrackMediaService {
+  readonly audioWindowSeconds?: number;
+  probe(): Promise<MediaProbe>;
+  subtitles(track: EmbeddedTrack): Promise<Cue[]>;
+  audioSegment(
+    track: EmbeddedTrack,
+    start: number,
+    seconds?: number,
+  ): Promise<Blob>;
+  dispose(): void;
+}
 const textCodecs = new Set([
   "subrip",
   "srt",
@@ -31,11 +42,14 @@ export function trackLabel(t: EmbeddedTrack) {
 }
 /** WORKERFS provides seekable, read-only File access. Video bytes never enter MEMFS. */
 export class EmbeddedMediaService {
+  readonly audioWindowSeconds = 30;
   private engine?: FFmpeg;
   private initialization?: Promise<FFmpeg>;
   private queue: Promise<unknown> = Promise.resolve();
   private generation = 0;
   private subtitleCache = new Map<number, Cue[]>();
+  private pendingSubtitles = new Map<number, Promise<Cue[]>>();
+  private audioCache = new Map<string, Promise<Blob>>();
   constructor(private file: File) {}
   dispose() {
     this.generation++;
@@ -44,6 +58,8 @@ export class EmbeddedMediaService {
     this.initialization = undefined;
     this.queue = Promise.resolve();
     this.subtitleCache.clear();
+    this.pendingSubtitles.clear();
+    this.audioCache.clear();
   }
   private load() {
     if (!this.initialization) {
@@ -55,8 +71,8 @@ export class EmbeddedMediaService {
         const engine = new FFmpeg();
         this.engine = engine;
         await engine.load({
-          coreURL: new URL("ffmpeg/ffmpeg-core.js", document.baseURI).href,
-          wasmURL: new URL("ffmpeg/ffmpeg-core.wasm", document.baseURI).href,
+          coreURL: new URL("/ffmpeg/ffmpeg-core.js", document.baseURI).href,
+          wasmURL: new URL("/ffmpeg/ffmpeg-core.wasm", document.baseURI).href,
         });
         await engine.createDir("/source");
         await engine.mount(
@@ -146,6 +162,16 @@ export class EmbeddedMediaService {
     });
   }
   subtitles(track: EmbeddedTrack): Promise<Cue[]> {
+    const existing = this.pendingSubtitles.get(track.index);
+    if (existing) return existing;
+    const promise = this.extractSubtitles(track).finally(() => {
+      if (this.pendingSubtitles.get(track.index) === promise)
+        this.pendingSubtitles.delete(track.index);
+    });
+    this.pendingSubtitles.set(track.index, promise);
+    return promise;
+  }
+  private extractSubtitles(track: EmbeddedTrack): Promise<Cue[]> {
     if (!track.supported)
       return Promise.reject(
         new Error(
@@ -197,6 +223,29 @@ export class EmbeddedMediaService {
     track: EmbeddedTrack,
     start: number,
     seconds = 120,
+  ): Promise<Blob> {
+    const key = `${track.index}:${start}:${seconds}`;
+    const existing = this.audioCache.get(key);
+    if (existing) {
+      this.audioCache.delete(key);
+      this.audioCache.set(key, existing);
+      return existing;
+    }
+    const promise = this.extractAudio(track, start, seconds).catch(
+      (error: unknown) => {
+        if (this.audioCache.get(key) === promise) this.audioCache.delete(key);
+        throw error;
+      },
+    );
+    this.audioCache.set(key, promise);
+    while (this.audioCache.size > 3)
+      this.audioCache.delete(this.audioCache.keys().next().value!);
+    return promise;
+  }
+  private extractAudio(
+    track: EmbeddedTrack,
+    start: number,
+    seconds: number,
   ): Promise<Blob> {
     return this.task(async (e, input) => {
       try {

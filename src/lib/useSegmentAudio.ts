@@ -1,10 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { RefObject } from "react";
-import type { EmbeddedMediaService, EmbeddedTrack } from "./embedded";
-const WINDOW = 120;
+import type { TrackMediaService, EmbeddedTrack } from "./embedded";
 export function useSegmentAudio(
   video: RefObject<HTMLVideoElement | null>,
-  service: RefObject<EmbeddedMediaService | null>,
+  service: RefObject<TrackMediaService | null>,
   volume: number,
   muted: boolean,
   speed: number,
@@ -24,6 +23,11 @@ export function useSegmentAudio(
     [loading, setLoading] = useState(false);
   const current = useRef({ volume, muted, speed, notify });
   current.current = { volume, muted, speed, notify };
+  const toggleWhileBuffering = useCallback((): boolean | undefined => {
+    if (!buffering.current || background.current) return undefined;
+    wantPlay.current = !wantPlay.current;
+    return wantPlay.current;
+  }, []);
   const restore = useCallback(() => {
     serial.current++;
     selected.current = null;
@@ -43,7 +47,11 @@ export function useSegmentAudio(
       const key = track.index + ":" + start;
       let promise = cache.current.get(key);
       if (!promise) {
-        promise = service.current!.audioSegment(track, start);
+        promise = service.current!.audioSegment(
+          track,
+          start,
+          service.current!.audioWindowSeconds ?? 120,
+        );
         cache.current.set(key, promise);
         while (cache.current.size > 3)
           cache.current.delete(cache.current.keys().next().value!);
@@ -60,6 +68,7 @@ export function useSegmentAudio(
       const v = video.current,
         t = selected.current;
       if (!v || !t || !service.current) return;
+      const WINDOW = service.current.audioWindowSeconds ?? 120;
       const start = Math.floor(time / WINDOW) * WINDOW;
       if (windowStart.current === start && audio.current?.src) {
         const a = audio.current;
@@ -164,6 +173,7 @@ export function useSegmentAudio(
       const t = selected.current,
         a = audio.current;
       if (!t || !a || buffering.current) return;
+      const WINDOW = service.current?.audioWindowSeconds ?? 120;
       const elapsed = v.currentTime - windowStart.current;
       if (elapsed < 0 || elapsed >= WINDOW) {
         void prepare(v.currentTime, !v.paused);
@@ -173,7 +183,7 @@ export function useSegmentAudio(
         a.currentTime = Math.max(0, elapsed);
       if (
         !v.paused &&
-        WINDOW - elapsed < 25 &&
+        WINDOW - elapsed < Math.min(25, WINDOW / 3) &&
         Number.isFinite(v.duration) &&
         windowStart.current + WINDOW < v.duration
       )
@@ -212,6 +222,10 @@ export function useSegmentAudio(
     active,
     loading,
     preparingInBackground: loading && background.current,
+    // Internal window transitions preserve playback intent. They must not wake
+    // player chrome or record the viewer as having paused playback.
+    isInternalPause: () => buffering.current && !background.current,
+    toggleWhileBuffering,
     select,
     restore,
     audio,
