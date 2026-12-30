@@ -402,8 +402,8 @@ test("MKV exposes and plays embedded subtitle and alternate audio tracks locally
       page.evaluate(() => (window as any).__alternateAudio.playbackRate),
     )
     .toBe(1.5);
-  // Cross a real extracted-audio boundary with the controls hidden.
-  // Internal pause/play must not be treated as viewer activity.
+  // Cross a real extracted-audio boundary without pausing the video or
+  // treating the rollover as viewer activity.
   await page.locator("video").evaluate(async (v: HTMLVideoElement) => {
     v.currentTime = 110;
     await v.play().catch((error: DOMException) => {
@@ -445,7 +445,7 @@ test("MKV exposes and plays embedded subtitle and alternate audio tracks locally
     .toBe(true);
   expect(
     await page.evaluate(() => (window as any).__seamPauses),
-  ).toBeGreaterThan(0);
+  ).toBe(0);
   expect(await page.evaluate(() => (window as any).__seamControlsShown)).toBe(
     false,
   );
@@ -498,6 +498,8 @@ test("MKV exposes and plays embedded subtitle and alternate audio tracks locally
       const sub = probe.tracks.find((t: any) => t.type === "subtitle");
       const audio = probe.tracks.filter((t: any) => t.type === "audio");
       const cues = await s.subtitles(sub);
+      const windowCues = await s.subtitlesWindow(sub, 0, 30);
+      const emptyWindow = await s.subtitlesWindow(sub, 60, 30);
       const blob = await s.audioSegment(audio[1], 0);
       const a = new Audio();
       const url = URL.createObjectURL(blob);
@@ -510,7 +512,7 @@ test("MKV exposes and plays embedded subtitle and alternate audio tracks locally
       a.removeAttribute("src");
       a.load();
       URL.revokeObjectURL(url);
-      return { tracks: probe.tracks, cues, duration };
+      return { tracks: probe.tracks, cues, windowCues, emptyWindow, duration };
     } finally {
       s.dispose();
     }
@@ -521,5 +523,7 @@ test("MKV exposes and plays embedded subtitle and alternate audio tracks locally
       .map((t: any) => t.language),
   ).toEqual(["eng", "spa"]);
   expect(result.cues[0].text).toBe("Embedded movie subtitles.");
+  expect(result.windowCues[0].text).toBe("Embedded movie subtitles.");
+  expect(result.emptyWindow).toEqual([]);
   expect(result.duration).toBeGreaterThan(10);
 });
